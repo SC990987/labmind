@@ -1,0 +1,9 @@
+name: {{name}}
+description: ""
+# How the queue launches one run; {python} is the interpreter that runs labmind.
+train_command: "{python} -m train --config {config} --seed {seed} {overrides}"
+primary_metric: auc        # evaluation metric the training code logs (run.log_eval)
+primary_split: val
+metric_mode: max           # max | min
+key_params: []             # dotted config keys to show in reports, e.g. [model.widths, optim.lr]
+global_memory: true        # also read and promote to ~/.labmind/memory

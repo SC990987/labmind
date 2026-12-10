@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77"]  # 77+ reads the SPDX license fields below
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "labmind"
+version = "0.1.0"
+description = "An agentic machine-learning research loop: reproducible runs, experiment analysis, and literature/experiment/procedural memory."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+keywords = ["machine learning", "research agent", "experiment tracking", "reproducibility", "arxiv"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+# The core (tracking, analysis, memory, literature, queue) needs only numpy and
+# PyYAML, so analysis and memory work in a light environment without torch.
+# Checkpoint helpers import torch lazily.
+dependencies = ["numpy>=1.24", "pyyaml>=6.0"]
+
+[project.optional-dependencies]
+torch = ["torch>=2.2"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+labmind = "labmind.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+labmind = ["guide/*.md", "templates/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
