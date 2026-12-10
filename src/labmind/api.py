@@ -61,14 +61,33 @@ def report(project_dir: str | Path | None = None, selectors: Iterable[str] = ("l
 
 
 def compare(project_dir: str | Path | None = None, selectors: Iterable[str] = (), benchmark: str | None = None,
-            baseline: str | None = None) -> dict[str, Any]:
+            baseline: str | None = None, also: Iterable[str] = ()) -> dict[str, Any]:
     """Group runs by config (pooling seeds), show only the config keys that differ,
-    test each group against a baseline (Welch over seeds) and optionally a published entry."""
+    test each group against a baseline (Welch over seeds) and optionally a published entry.
+    ``also``: further eval metrics (such as an issue's metric), read at the checkpoint the
+    primary metric selects and tested the same way."""
     from labmind.tracking.runs import load_run, select_runs
 
     p = _project(project_dir)
     recs = [load_run(path) for path in select_runs(p.runs_dir, list(selectors))]
-    return rpt.compare_runs(recs, p, bench_ref=benchmark, baseline=baseline)
+    return rpt.compare_runs(recs, p, bench_ref=benchmark, baseline=baseline, also=also)
+
+
+def writeup(doc_ids: Iterable[str] = (), figures: bool = True,
+            project_dir: str | Path | None = None) -> dict[str, Any]:
+    """Create or refresh paper-ready reports in ``reports/<id>/`` for issues or experiments:
+    README.md (the agent's narrative around generated blocks: facts, evidence, experiments,
+    results tables, figures, provenance, references), figures (PNG and PDF), tables (CSV,
+    Markdown, LaTeX) and references.bib; then the index ``reports/README.md``. No ids refreshes
+    every existing report. Each result lists the sections still to write and any warnings."""
+    from labmind import writeup as wu
+
+    p = _project(project_dir)
+    ids = [i for i in doc_ids if i]
+    reports = [wu.writeup(p, i, figures=figures) for i in ids] if ids else wu.writeup_all(p, figures=figures)
+    if ids:
+        wu.write_index(p)
+    return {"reports": reports, "index": p.rel(p.reports_dir / "README.md")}
 
 
 def leaderboard(project_dir: str | Path | None = None, top: int = 10) -> dict[str, Any]:
@@ -154,10 +173,11 @@ def queue_status(path: str, project_dir: str | Path | None = None) -> dict[str, 
 
 
 def queue_run(path: str, dry_run: bool = False, retry_failed: bool = False, keep_going: bool = False,
-              notify: bool = False, only: list[int] | None = None,
+              notify: bool = False, only: list[int] | None = None, executor: str | None = None,
               project_dir: str | Path | None = None) -> dict[str, Any]:
-    """Run a queue's pending jobs in order (blocking; training output goes to stderr and each
-    run's stdout.log). Meant for humans and schedulers: queues take hours, not tool-call time."""
+    """Run a queue's pending jobs. Local executor: in order, blocking (training output goes to
+    stderr and each run's stdout.log); meant for humans and schedulers, since queues take hours.
+    Slurm executor: submits one batch job per pending run and returns."""
     import contextlib
     import sys
 
@@ -167,8 +187,18 @@ def queue_run(path: str, dry_run: bool = False, retry_failed: bool = False, keep
     p = _project(project_dir)
     with contextlib.redirect_stdout(sys.stderr):
         code = run_queue(p, path, dry_run=dry_run, retry_failed=retry_failed, keep_going=keep_going,
-                         notify=notify, only=only)
+                         notify=notify, only=only, executor=executor)
     return {"exit_code": code, **qs(p, path)}
+
+
+def queue_reset(path: str, only: list[int] | None = None, yes: bool = False,
+                project_dir: str | Path | None = None) -> dict[str, Any]:
+    """Archive the run directories of a queue's jobs (to runs/_archive/<time>-<queue>/) so the
+    queue starts from scratch; their records leave memory/experiments/runs.jsonl with them.
+    Without ``yes`` only reports what would move. Refuses while a run is running or queued."""
+    from labmind.queue import reset_queue
+
+    return reset_queue(_project(project_dir), path, only=only, yes=yes)
 
 
 def queue_list(project_dir: str | Path | None = None) -> dict[str, Any]:
@@ -188,6 +218,39 @@ def queue_list(project_dir: str | Path | None = None) -> dict[str, Any]:
     return {"queues": out}
 
 
+# ---------------------------------------------------------------- executors and jobs
+def executors(project_dir: str | Path | None = None) -> dict[str, Any]:
+    """Executors configured in labmind.yaml (local plus Slurm ones), the default for queues,
+    and whether sbatch is available on this machine."""
+    from labmind import slurm
+    from labmind.executors import configured, default_name
+
+    p = _project(project_dir)
+    return {"default": default_name(p), "executors": [e.to_dict() for e in configured(p).values()],
+            "sbatch_available": slurm.available()}
+
+
+def job_submit(command: list[str], executor: str | None = None, name: str | None = None,
+               options: dict[str, Any] | None = None, time: str | None = None, write: str | None = None,
+               dry_run: bool = False, project_dir: str | Path | None = None) -> dict[str, Any]:
+    """Submit a command that is not a queued run (data preparation, evaluation, analysis, a sweep
+    driver) as a Slurm job with an executor's environment setup and sbatch options. ``{python}``
+    in the command is the executor's interpreter; ``options`` adds or overrides sbatch options;
+    ``write`` saves the script at that path (relative to the project); ``dry_run`` does not submit."""
+    from labmind.jobs import submit_job
+
+    return submit_job(_project(project_dir), list(command), executor=executor, name=name, options=options,
+                      time=time, write=write, dry_run=dry_run)
+
+
+def job_list(n: int = 20, project_dir: str | Path | None = None) -> dict[str, Any]:
+    """Slurm jobs submitted from this project (other jobs, queued runs and their automatic
+    resubmissions) with their current states and log files."""
+    from labmind.jobs import list_jobs
+
+    return list_jobs(_project(project_dir), n=n)
+
+
 def test_ledger(project_dir: str | Path | None = None) -> dict[str, Any]:
     """Every recorded test-set evaluation (run, reason, metrics)."""
     from labmind.tracking.ledger import read_ledger
@@ -200,7 +263,7 @@ def test_ledger(project_dir: str | Path | None = None) -> dict[str, Any]:
 def memory_search(query: str, types: Iterable[str] | None = None, scope: str = "all",
                   status: Iterable[str] | None = None, k: int = 10, project_dir: str | Path | None = None) -> dict[str, Any]:
     """BM25 search over literature, experimental and procedural memory and fetched paper
-    sources. types: paper, technique, experiment, lesson, playbook, agenda, fulltext."""
+    sources. types: paper, technique, experiment, issue, lesson, playbook, agenda, fulltext."""
     from labmind.memory.index import search_project
 
     p = _project(project_dir)
@@ -235,8 +298,9 @@ def memory_show(doc_id: str, project_dir: str | Path | None = None) -> dict[str,
 
 def memory_new(doc_type: str, title: str, fields: dict[str, Any] | None = None, scope: str = "project",
                doc_id: str | None = None, project_dir: str | Path | None = None) -> dict[str, Any]:
-    """Create a memory document from its template (paper, technique, experiment, lesson,
-    playbook, agenda); returns its id and path for the body to be filled in."""
+    """Create a memory document from its template (paper, technique, experiment, issue, lesson,
+    playbook, agenda); returns its id and path for the body to be filled in. Experiments and
+    issues are numbered (E004-<slug>, I002-<slug>)."""
     from labmind.memory.store import MemoryStore
 
     p = _project(project_dir)
@@ -390,6 +454,68 @@ def lit_queries(n: int = 30, project_dir: str | Path | None = None) -> dict[str,
     return {"queries": previous_queries(_project(project_dir), n=n)}
 
 
+def lit_verify(ids: Iterable[str] = (), report: str | None = None, doi_source: str | None = "s2",
+               project_dir: str | Path | None = None) -> dict[str, Any]:
+    """Check that paper cards describe real papers: title, authors and year against arXiv, and the DOI
+    against Semantic Scholar or INSPIRE-HEP. ``report`` (an issue or experiment id) checks every paper its
+    report cites or relies on, and lists citations in its text that match no card. A card whose verdict is
+    'fabricated or wrong' must not be cited."""
+    from labmind.literature.verify import verify_card
+    from labmind.memory.store import MemoryStore
+
+    p = _project(project_dir)
+    store = MemoryStore.for_project(p)
+    wanted = [i for i in ids if i]
+    unresolved: list[str] = []
+    if report:
+        from labmind import writeup as wu
+
+        doc = store.get(report, "project") or wu.find_experiment(store, report)
+        if doc is None or doc.type not in ("issue", "experiment"):
+            raise LookupError(f"no issue or experiment {report!r} in project memory")
+        from labmind.memory.store import file_stem
+
+        readme = p.reports_dir / file_stem(doc.id) / "README.md"
+        text = readme.read_text(encoding="utf-8") if readme.is_file() else ""
+        found = wu.collect_citations(p, store, doc, wu.study(p, store, doc), text)
+        unresolved = found["unresolved"]
+        wanted += [r for r in found["cited"] + found["uncited"] if r not in wanted]
+    results = []
+    for ref in wanted:
+        card = store.get(ref)
+        if card is None or card.type != "paper":
+            results.append({"id": ref, "title": None, "verdict": "no card",
+                            "checks": [{"level": "error", "check": "card", "message": "no paper card with this id"}]})
+            continue
+        results.append(verify_card(card, doi_source=None if doi_source in (None, "none") else doi_source))
+    return {"report": report, "papers": results, "unresolved": unresolved,
+            "ok": not unresolved and all(r["verdict"] in ("verified", "check") for r in results)}
+
+
+def lit_bibtex(ref: str, source: str = "inspire", write: bool = False,
+               project_dir: str | Path | None = None) -> dict[str, Any]:
+    """BibTeX of a paper from the database authoritative for its field (INSPIRE-HEP for high-energy
+    physics, Semantic Scholar otherwise, or arXiv). ``write`` puts it in the paper card's Citation section."""
+    from labmind.literature.verify import fetch_bibtex, set_card_bibtex
+    from labmind.memory.store import MemoryStore
+
+    p = _project(project_dir)
+    store = MemoryStore.for_project(p)
+    card = store.get(ref if ":" in ref else f"arxiv:{ref}")
+    lookup = ref
+    if card is not None and not card.id.lower().startswith("arxiv:") and card.meta.get("doi"):
+        lookup = f"doi:{card.meta['doi']}"
+    elif card is not None:
+        lookup = card.id.split(":", 1)[1]
+    text = fetch_bibtex(lookup, source)
+    if write:
+        if card is None:
+            raise LookupError(f"no paper card for {ref}: create it with labmind lit get first")
+        set_card_bibtex(card, text, source)
+    return {"ref": ref, "source": source, "bibtex": text, "card": p.rel(card.path) if card is not None else None,
+            "written": bool(write)}
+
+
 # ---------------------------------------------------------------- project setup
 def init(root: str | Path = ".", name: str | None = None, upgrade_agents: bool = False,
          claude: bool = True) -> dict[str, Any]:
@@ -409,8 +535,8 @@ def benchmarks(bid: str | None = None, project_dir: str | Path | None = None) ->
 
 
 def guide(topic: str | None = None) -> dict[str, Any]:
-    """labmind's operating guides for agents (overview, loop, literature, experiments,
-    analysis, rigor, memory, training-contract)."""
+    """labmind's operating guides for agents (overview, loop, kickoff, literature, experiments,
+    analysis, diagnosis, rigor, memory, training-contract, hpc)."""
     from labmind.guide import get_topic, list_topics
 
     if topic is None:

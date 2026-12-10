@@ -1,0 +1,331 @@
+"""Slurm: batch scripts, submission and job states.
+
+labmind talks to Slurm only through its command-line tools (``sbatch``,
+``squeue``, ``sacct``), so it needs no Slurm library and works on any cluster
+that has them. Two kinds of script are rendered from an executor
+(:mod:`labmind.executors`):
+
+* a **run script** for each queued training run. It launches the run with
+  its output in the run's ``stdout.log``. When Slurm warns that the time
+  limit is near (``--signal=B:USR1@<grace>``), the script asks the run to
+  checkpoint (SIGTERM, the same graceful stop as Ctrl-C). If the run exits
+  as interrupted, the script resubmits itself, so a long run continues
+  across jobs. Every step is recorded in ``<run>/slurm/jobs.jsonl``.
+* a **task script** for any other command (``labmind job submit``).
+"""
+
+from __future__ import annotations
+
+import getpass
+import os
+import re
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any, Iterable
+
+from labmind import __version__
+
+
+class SlurmError(RuntimeError):
+    pass
+
+
+# States in which a job can still run (squeue also lists jobs briefly after they end).
+ACTIVE_STATES = frozenset({
+    "PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED",
+    "RESIZING", "SUSPENDED", "STOPPED", "SIGNALING", "STAGE_OUT", "RESV_DEL_HOLD", "SPECIAL_EXIT",
+})
+
+_OPTION = re.compile(r"^[a-z][a-z0-9-]*$")
+_TIME = re.compile(r"^(?:(\d+)-)?(\d+)(?::(\d+))?(?::(\d+))?$")
+
+
+# ---------------------------------------------------------------- options
+def normalize_options(options: dict | None, where: str = "sbatch options") -> dict[str, Any]:
+    """sbatch long option names without leading dashes; ``cpus_per_task`` becomes ``cpus-per-task``."""
+    if options is None:
+        return {}
+    if not isinstance(options, dict):
+        raise SlurmError(f"{where} must be a mapping of sbatch option -> value, e.g. {{time: '4:00:00'}}")
+    out: dict[str, Any] = {}
+    for key, val in options.items():
+        name = str(key).strip().lstrip("-").replace("_", "-").lower()
+        if not _OPTION.match(name):
+            raise SlurmError(f"{where}: {key!r} is not an sbatch option name")
+        if isinstance(val, (dict, list)):
+            raise SlurmError(f"{where}: {name} must be a single value, not {type(val).__name__}")
+        if isinstance(val, str) and "\n" in val:
+            raise SlurmError(f"{where}: {name} must be on one line")
+        out[name] = val
+    return out
+
+
+def merge_options(*layers: dict | None) -> dict[str, Any]:
+    """Later layers win; a value of ``None`` or ``false`` removes an option."""
+    out: dict[str, Any] = {}
+    for layer in layers:
+        for key, val in (layer or {}).items():
+            out[key] = val
+    return {k: v for k, v in out.items() if v is not None and v is not False}
+
+
+def sbatch_lines(options: dict[str, Any]) -> list[str]:
+    lines = []
+    for key, val in options.items():
+        lines.append(f"#SBATCH --{key}" if val is True else f"#SBATCH --{key}={val}")
+    return lines
+
+
+def parse_time(value: Any) -> int | None:
+    """Seconds in a Slurm time limit (``minutes``, ``MM:SS``, ``HH:MM:SS``, ``D-HH``,
+    ``D-HH:MM``, ``D-HH:MM:SS``); None when unset or unlimited."""
+    if value is None or value is True:
+        return None
+    text = str(value).strip().lower()
+    if text in ("", "infinite", "unlimited"):
+        return None
+    m = _TIME.match(text)
+    if not m:
+        raise SlurmError(f"cannot read the time limit {value!r} (use e.g. '30', '4:00:00' or '2-00:00:00')")
+    days, a, b, c = m.groups()
+    a = int(a)
+    if days is not None:  # D-HH[:MM[:SS]]
+        return ((int(days) * 24 + a) * 60 + int(b or 0)) * 60 + int(c or 0)
+    if b is None:  # minutes
+        return a * 60
+    if c is None:  # MM:SS
+        return a * 60 + int(b)
+    return (a * 60 + int(b)) * 60 + int(c)
+
+
+def check_grace(options: dict[str, Any], grace_seconds: int, where: str) -> None:
+    limit = parse_time(options.get("time"))
+    if limit is not None and grace_seconds >= limit:
+        raise SlurmError(f"{where}: grace_seconds ({grace_seconds}) must be shorter than the time limit "
+                         f"({options['time']}); raise the limit or lower grace_seconds")
+
+
+def python_words(python: str) -> str:
+    """An interpreter setting as shell words: ``python``, ``/opt/env/bin/python``,
+    or a launcher prefix such as ``apptainer exec img.sif python``."""
+    return " ".join(shlex.quote(w) for w in shlex.split(python))
+
+
+def _setup_block(setup: str, executor: str) -> str:
+    lines = [ln.rstrip() for ln in (setup or "").strip("\n").splitlines()]
+    if not any(ln.strip() for ln in lines):
+        return ""
+    return f"# setup (executor '{executor}')\n" + "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- scripts
+RUN_SCRIPT = r"""#!/bin/bash
+__SBATCH__
+# Generated by labmind __VERSION__ for run __RUN_ID__ (queue __QUEUE__, job #__INDEX__).
+# Written again at every submission: change labmind.yaml (executors) or the queue
+# file (resources), not this file.
+
+set -u
+cd __ROOT__ || exit 1
+__SETUP__
+RUN_DIR=__RUN_DIR__
+SCRIPT=__SCRIPT__
+MAX_RESUBMITS=__MAX_RESUBMITS__
+GRACEFUL_EXIT=3   # exit code of a run that checkpointed and stopped on request
+JOBS_LOG="$RUN_DIR/slurm/jobs.jsonl"
+export PYTHONUNBUFFERED=1
+mkdir -p "$RUN_DIR/slurm"
+
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+node() { echo "${SLURMD_NODENAME:-$(hostname)}"; }
+record() {  # record EVENT [more JSON fields, starting with a comma]
+  printf '{"at":"%s","event":"%s","job_id":"%s","node":"%s"%s}\n' \
+    "$(now)" "$1" "${SLURM_JOB_ID:-}" "$(node)" "${2:-}" >> "$JOBS_LOG"
+}
+# resubmissions since labmind last submitted this run
+RESUBMITS=$(awk '/"event": *"submitted"/{n=0} /"event": *"resubmitted"/{n++} END{print n+0}' "$JOBS_LOG" 2>/dev/null)
+RESUBMITS=${RESUBMITS:-0}
+
+record started ",\"resubmits\":$RESUBMITS"
+printf '\n===== %s Slurm job %s on %s (resubmission %s)\n' "$(now)" "${SLURM_JOB_ID:-?}" "$(node)" \
+  "$RESUBMITS" >> "$RUN_DIR/stdout.log"
+
+submit_again() {  # in a subshell: this job's SLURM_* variables must not leak into the next job
+  for v in $(compgen -e); do
+    case "$v" in
+      SLURM_CONF) ;;
+      SLURM_*) unset "$v" ;;
+    esac
+  done
+  sbatch --parsable "$SCRIPT"
+}
+
+child=""
+stop=""
+on_usr1() { stop=time_limit; if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null; fi; }
+on_term() { [ -n "$stop" ] || stop=terminated; if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null; fi; }
+trap on_usr1 USR1
+trap on_term TERM INT
+
+__COMMAND__ >> "$RUN_DIR/stdout.log" 2>&1 &
+child=$!
+# A trapped signal interrupts `wait`; keep waiting until the run itself has exited.
+wait "$child"; code=$?
+while kill -0 "$child" 2>/dev/null; do wait "$child"; code=$?; done
+if [ "$code" -gt 128 ]; then wait "$child" 2>/dev/null; last=$?; [ "$last" -ne 127 ] && code=$last; fi
+
+record ended ",\"exit_code\":$code,\"stop\":\"$stop\""
+
+if [ "$code" -eq "$GRACEFUL_EXIT" ] && [ "$stop" = time_limit ]; then
+  if [ "$RESUBMITS" -lt "$MAX_RESUBMITS" ]; then
+    next=$(submit_again)
+    next=${next%%;*}
+    if [ -n "$next" ]; then
+      record resubmitted ",\"next_job_id\":\"$next\""
+      echo "[labmind] time limit: the run checkpointed; resubmitted as Slurm job $next"
+    else
+      echo "[labmind] time limit: the run checkpointed but resubmission failed; run labmind queue run again" >&2
+    fi
+  else
+    echo "[labmind] time limit: the run checkpointed; resubmission limit ($MAX_RESUBMITS) reached" >&2
+  fi
+fi
+exit "$code"
+"""
+
+TASK_SCRIPT = r"""#!/bin/bash
+__SBATCH__
+# Generated by labmind __VERSION__: job '__NAME__'.
+
+set -u
+cd __ROOT__ || exit 1
+__SETUP__
+export PYTHONUNBUFFERED=1
+printf '===== %s Slurm job %s on %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${SLURM_JOB_ID:-?}" \
+  "${SLURMD_NODENAME:-$(hostname)}"
+__COMMAND__
+"""
+
+
+def _fill(template: str, values: dict[str, str]) -> str:
+    for key, val in values.items():
+        template = template.replace(f"__{key}__", val)
+    return template
+
+
+def render_run_script(*, command: list[str], root: Path, run_dir: Path, script: Path, run_id: str,
+                      queue: str, index: int, options: dict[str, Any], setup: str, executor: str,
+                      grace_seconds: int, max_resubmits: int) -> str:
+    """The batch script of one queued run (see the module docstring)."""
+    opts = merge_options({"job-name": f"{queue}-{index}", "output": str(run_dir / "slurm" / "%j.out"),
+                          "open-mode": "append"}, options, {"signal": f"B:USR1@{int(grace_seconds)}"})
+    check_grace(opts, grace_seconds, f"run {run_id}")
+    return _fill(RUN_SCRIPT, {
+        "SBATCH": "\n".join(sbatch_lines(opts)),
+        "VERSION": __version__,
+        "RUN_ID": run_id,
+        "QUEUE": queue,
+        "INDEX": str(index),
+        "ROOT": shlex.quote(str(root)),
+        "SETUP": _setup_block(setup, executor),
+        "RUN_DIR": shlex.quote(str(run_dir)),
+        "SCRIPT": shlex.quote(str(script)),
+        "MAX_RESUBMITS": str(int(max_resubmits)),
+        "COMMAND": shlex.join(command),
+    })
+
+
+def render_task_script(*, command: str, root: Path, name: str, options: dict[str, Any], setup: str,
+                       executor: str) -> str:
+    """The batch script of a job that is not a queued run; ``command`` is shell text."""
+    return _fill(TASK_SCRIPT, {
+        "SBATCH": "\n".join(sbatch_lines(options)),
+        "VERSION": __version__,
+        "NAME": name,
+        "ROOT": shlex.quote(str(root)),
+        "SETUP": _setup_block(setup, executor),
+        "COMMAND": command,
+    })
+
+
+# ---------------------------------------------------------------- submission and state
+def available() -> bool:
+    return shutil.which("sbatch") is not None
+
+
+def submit(script: Path, cwd: Path) -> str:
+    """``sbatch`` a script; returns the job id."""
+    if not available():
+        raise SlurmError("sbatch not found: submit from a login node of the Slurm cluster, "
+                         "or run on this machine with --executor local")
+    try:
+        proc = subprocess.run(["sbatch", "--parsable", str(script)], cwd=cwd, capture_output=True, text=True,
+                              timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SlurmError(f"sbatch did not run: {exc}") from exc
+    if proc.returncode != 0:
+        raise SlurmError(f"sbatch refused {script.name}: {(proc.stderr or proc.stdout).strip()}")
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    job = lines[-1].split(";")[0] if lines else ""
+    if not job:
+        raise SlurmError("sbatch printed no job id")
+    return job
+
+
+def _user() -> str:
+    try:
+        return os.environ.get("USER") or getpass.getuser()
+    except Exception:  # noqa: BLE001 - no user name: squeue -u cannot be used
+        return ""
+
+
+def job_states(job_ids: Iterable[str]) -> dict[str, str] | None:
+    """Current Slurm state of each job id: PENDING, RUNNING, ... while it can still
+    run; COMPLETED, FAILED, TIMEOUT, CANCELLED, ... (from ``sacct``) after it ended;
+    ENDED when it left the queue and accounting has no record. None when this
+    machine has no Slurm tools to ask."""
+    ids = sorted({str(j) for j in job_ids if j})
+    if not ids:
+        return {}
+    if shutil.which("squeue") is None:
+        return None
+    cmd = ["squeue", "-h", "-o", "%i|%T"]
+    user = _user()
+    cmd += ["-u", user] if user else ["-j", ",".join(ids)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0 and user:
+        return None
+    listed = {}
+    for line in proc.stdout.splitlines():
+        if "|" in line:
+            jid, state = line.split("|", 1)
+            listed[jid.strip()] = state.strip()
+    states = {j: listed[j] for j in ids if j in listed}
+    missing = [j for j in ids if j not in states]
+    if missing and shutil.which("sacct"):
+        try:
+            proc = subprocess.run(["sacct", "-n", "-X", "-P", "-j", ",".join(missing), "-o", "JobID,State"],
+                                  capture_output=True, text=True, timeout=60)
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():  # a requeued job has several lines: the last wins
+                    parts = line.split("|")
+                    if len(parts) >= 2 and parts[0].strip() in missing and parts[1].strip():
+                        states[parts[0].strip()] = parts[1].split()[0]  # "CANCELLED by 123" -> CANCELLED
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    for j in missing:
+        states.setdefault(j, "ENDED")
+    return states
+
+
+def job_active(job_id: str) -> bool | None:
+    """Whether a Slurm job can still run; None when Slurm cannot be asked from here."""
+    states = job_states([job_id])
+    if states is None:
+        return None
+    return states.get(str(job_id)) in ACTIVE_STATES

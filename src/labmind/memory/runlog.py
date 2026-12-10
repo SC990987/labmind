@@ -12,7 +12,7 @@ from pathlib import Path
 
 from labmind.project import Project
 from labmind.tracking.runs import load_run, select_runs
-from labmind.util import atomic_write_text, canonical_json, iter_jsonl
+from labmind.util import append_jsonl, atomic_write_text, canonical_json, iter_jsonl
 
 RUNLOG_NAME = "runs.jsonl"
 
@@ -50,3 +50,17 @@ def sync_all(project: Project) -> int:
     kept = [r for r in read_runlog(project) if r.get("run_id") not in present]
     _write(project, kept + list(present.values()))
     return len(present)
+
+
+def remove_records(project: Project, run_ids, keep_in: str | Path | None = None) -> list[dict]:
+    """Drop the records of ``run_ids`` (used when their run directories are archived);
+    ``keep_in`` receives a copy of what was dropped."""
+    ids = set(run_ids)
+    records = read_runlog(project)
+    removed = [r for r in records if r.get("run_id") in ids]
+    if removed:
+        if keep_in is not None:
+            for rec in removed:
+                append_jsonl(keep_in, rec)
+        _write(project, [r for r in records if r.get("run_id") not in ids])
+    return removed

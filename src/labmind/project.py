@@ -12,7 +12,7 @@ Manifest keys (all optional except ``name``)::
     metric_mode: max             # max | min
     key_params: [model.widths, optim.lr, train.batch_size]   # shown in reports
     paths: {runs: runs, memory: memory, configs: configs, queue: queue,
-            benchmarks: benchmarks, literature: literature_src, task: TASK.md}
+            benchmarks: benchmarks, literature: literature_src, reports: reports, task: TASK.md}
     global_memory: true          # also search $LABMIND_HOME/memory
 
 ``{python}`` in commands is replaced by the interpreter running labmind, so a
@@ -37,6 +37,7 @@ DEFAULT_PATHS = {
     "queue": "queue",
     "benchmarks": "benchmarks",
     "literature": "literature_src",
+    "reports": "reports",
     "task": "TASK.md",
 }
 
@@ -87,6 +88,10 @@ class Project:
     @property
     def literature_dir(self) -> Path:
         return self.path("literature")
+
+    @property
+    def reports_dir(self) -> Path:
+        return self.path("reports")
 
     @property
     def task_file(self) -> Path:

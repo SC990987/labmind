@@ -45,11 +45,14 @@ class ConfigError(ValueError):
 
 
 class _Loader(yaml.SafeLoader):
-    """SafeLoader that also reads ``1e-3`` as a float.
+    """SafeLoader without two YAML 1.1 traps.
 
-    PyYAML follows YAML 1.1, where a float needs a dot (``1.0e-3``); ``1e-3``
-    silently loads as the *string* "1e-3", which then breaks an optimizer far
-    from the config file. This resolver closes that trap.
+    * ``1e-3`` is a float. PyYAML follows YAML 1.1, where a float needs a dot
+      (``1.0e-3``); ``1e-3`` silently loads as the *string* "1e-3", which then
+      breaks an optimizer far from the config file.
+    * ``24:00:00`` stays a string. YAML 1.1 reads colon-separated digits as a
+      base-60 number (86400), which turns a Slurm time limit of one day into
+      sixty (Slurm reads a bare number as minutes). YAML 1.2 dropped base 60.
     """
 
 
@@ -64,6 +67,25 @@ _Loader.add_implicit_resolver(
         re.X,
     ),
     list("-+0123456789."),
+)
+
+
+# Drop the base-60 int and float forms; re-add ints in their other notations.
+_Loader.yaml_implicit_resolvers = {
+    first: [(tag, rx) for tag, rx in items
+            if not (tag in ("tag:yaml.org,2002:int", "tag:yaml.org,2002:float") and "(?::" in rx.pattern)]
+    for first, items in _Loader.yaml_implicit_resolvers.items()
+}
+_Loader.add_implicit_resolver(
+    "tag:yaml.org,2002:int",
+    re.compile(
+        r"""^(?:[-+]?0b[0-1_]+
+        |[-+]?0[0-7_]+
+        |[-+]?(?:0|[1-9][0-9_]*)
+        |[-+]?0x[0-9a-fA-F_]+)$""",
+        re.X,
+    ),
+    list("-+0123456789"),
 )
 
 

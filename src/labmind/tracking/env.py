@@ -6,6 +6,7 @@ records end up in git.
 
 from __future__ import annotations
 
+import os
 import platform
 import subprocess
 import sys
@@ -118,9 +119,30 @@ def hardware() -> dict[str, Any]:
     return info
 
 
+SLURM_VARS = {  # what the scheduler allocated; no account or user names
+    "job_id": "SLURM_JOB_ID",
+    "partition": "SLURM_JOB_PARTITION",
+    "cluster": "SLURM_CLUSTER_NAME",
+    "nodes": "SLURM_JOB_NUM_NODES",
+    "cpus_per_task": "SLURM_CPUS_PER_TASK",
+    "gpus_on_node": "SLURM_GPUS_ON_NODE",
+    "mem_per_node_mb": "SLURM_MEM_PER_NODE",
+}
+
+
+def scheduler() -> dict[str, Any] | None:
+    """The Slurm allocation this process runs in, or None outside Slurm."""
+    if not os.environ.get("SLURM_JOB_ID"):
+        return None
+    return {key: os.environ[var] for key, var in SLURM_VARS.items() if os.environ.get(var)}
+
+
 def capture(root: str | Path | None = None) -> dict[str, Any]:
     """Environment snapshot for ``meta.json`` (the git diff is returned separately)."""
     env: dict[str, Any] = {"hardware": hardware(), "packages": package_versions(), "argv": sys.argv[:]}
+    slurm = scheduler()
+    if slurm:
+        env["slurm"] = slurm
     if root is not None:
         env["git"] = git_state(root)
     return env

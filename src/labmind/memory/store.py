@@ -10,6 +10,7 @@ Layout of a memory root (project: ``<project>/memory``; global:
     experiments/*.md                hypothesis-level experiment records type: experiment
     experiments/runs.jsonl          one compact record per run (automatic)
     experiments/test_ledger.jsonl   every test-set evaluation (automatic)
+    issues/*.md                     problems seen in runs, their diagnosis and fixes type: issue
     procedural/lessons/*.md         validated strategies, fixes, pitfalls type: lesson
     procedural/playbooks/*.md       step-by-step procedures            type: playbook
 
@@ -29,7 +30,7 @@ from labmind.memory.templates import BODIES
 from labmind.util import atomic_write_text, slugify, today
 
 SCOPES = ("project", "global")
-_EXP_ID = re.compile(r"^E(\d{3,})")
+NUMBERED = {"experiment": "E", "issue": "I"}  # ids E001-<slug>, I001-<slug>
 
 
 class MemoryError_(RuntimeError):
@@ -49,12 +50,15 @@ def _defaults(doc_type: str, doc_id: str, title: str) -> dict[str, Any]:
     elif doc_type == "technique":
         base.update(tags=[], sources=[], status="untested", evidence=[], updated=d)
     elif doc_type == "experiment":
-        base.update(status="planned", result="pending", hypothesis="", baseline=None, runs=[], queue=None,
-                    sources=[], tags=[], date=d)
+        base.update(status="planned", result="pending", hypothesis="", stage=None, baseline=None, runs=[],
+                    queue=None, sources=[], tags=[], date=d)
     elif doc_type == "lesson":
         base.update(kind="strategy", status="hypothesis", scope=[], evidence=[], sources=[], created=d, updated=d)
     elif doc_type == "playbook":
         base.update(status="draft", scope=[], updated=d)
+    elif doc_type == "issue":
+        base.update(status="open", severity="medium", phase="evidence", metric=None, evidence=[], sources=[],
+                    experiments=[], tags=[], created=d, updated=d)
     elif doc_type == "agenda":
         base.update(updated=d)
     return base
@@ -127,15 +131,21 @@ class MemoryStore:
             return self._root(scope) / "agenda.md"
         return self._root(scope) / TYPES[doc_type]["dir"] / f"{file_stem(doc_id)}.md"
 
-    def next_experiment_id(self, slug: str, scope: str = "project") -> str:
-        exp_dir = self._root(scope) / TYPES["experiment"]["dir"]
+    def next_number_id(self, doc_type: str, slug: str, scope: str = "project") -> str:
+        """Next ``E004-<slug>`` (experiments) or ``I002-<slug>`` (issues)."""
+        prefix = NUMBERED[doc_type]
+        pattern = re.compile(rf"^{prefix}(\d{{3,}})")
+        folder = self._root(scope) / TYPES[doc_type]["dir"]
         nums = [0]
-        if exp_dir.is_dir():
-            for p in exp_dir.glob("E*.md"):
-                m = _EXP_ID.match(p.stem)
+        if folder.is_dir():
+            for p in folder.glob(f"{prefix}*.md"):
+                m = pattern.match(p.stem)
                 if m:
                     nums.append(int(m.group(1)))
-        return f"E{max(nums) + 1:03d}-{slug}"
+        return f"{prefix}{max(nums) + 1:03d}-{slug}"
+
+    def next_experiment_id(self, slug: str, scope: str = "project") -> str:
+        return self.next_number_id("experiment", slug, scope)
 
     def new(self, doc_type: str, title: str, fields: dict[str, Any] | None = None, scope: str = "project",
             doc_id: str | None = None, body: str | None = None) -> Document:
@@ -144,8 +154,8 @@ class MemoryStore:
         doc_id = doc_id or fields.pop("id", None)
         if doc_type == "agenda":
             doc_id = "agenda"
-        elif doc_type == "experiment" and not doc_id:
-            doc_id = self.next_experiment_id(slugify(title, 40), scope)
+        elif doc_type in NUMBERED and not doc_id:
+            doc_id = self.next_number_id(doc_type, slugify(title, 40), scope)
         elif doc_type == "paper" and not doc_id:
             raise MemoryError_("a paper card needs an id such as arxiv:1402.4735 (use `labmind lit get`)")
         elif not doc_id:
@@ -170,7 +180,7 @@ class MemoryStore:
                 raise MemoryError_(f"'{key}' cannot be changed (references depend on it); create a new document")
         check_fields(doc.type, fields)
         doc.meta.update(fields)
-        if doc.type in ("lesson", "technique", "playbook", "agenda"):
+        if doc.type in ("lesson", "technique", "playbook", "issue", "agenda"):
             doc.meta["updated"] = today()
         doc.save()
         return doc

@@ -18,6 +18,15 @@ def isolated_home(tmp_path_factory, monkeypatch):
     return home
 
 
+@pytest.fixture(autouse=True)
+def outside_slurm(monkeypatch):
+    """Tests behave the same inside a Slurm job (on a cluster) as on a laptop."""
+    import os
+
+    for var in [v for v in os.environ if v.startswith(("SLURM_", "SLURMD_"))]:
+        monkeypatch.delenv(var)
+
+
 @pytest.fixture
 def project_dir(tmp_path, monkeypatch) -> Path:
     root = tmp_path / "proj"
@@ -101,3 +110,79 @@ def run_python(args, cwd):
     import subprocess
 
     return subprocess.run([sys.executable, *args], cwd=cwd, capture_output=True, text=True, timeout=120)
+
+
+# ---------------------------------------------------------------- fake Slurm tools
+FAKE_SBATCH = """#!/bin/bash
+dir="$(cd "$(dirname "$0")" && pwd)"
+if [ -n "${FAKE_SBATCH_FAIL:-}" ]; then echo "sbatch: error: invalid account" >&2; exit 1; fi
+n=$(cat "$dir/next_id" 2>/dev/null || echo 1000)
+echo "$((n + 1))" > "$dir/next_id"
+printf '%s\t%s\t%s\n' "$n" "$*" "${SLURM_JOB_ID:-none}" >> "$dir/sbatch_calls.log"
+echo "$n"
+"""
+FAKE_LISTER = """#!/bin/bash
+cat "$(cd "$(dirname "$0")" && pwd)/{name}.txt" 2>/dev/null
+exit 0
+"""
+
+
+class FakeSlurm:
+    """sbatch, squeue and sacct stand-ins on PATH: sbatch numbers jobs from 1000 and logs
+    its calls; squeue and sacct print whatever states a test sets."""
+
+    def __init__(self, bin_dir: Path):
+        self.bin = bin_dir
+
+    def queue(self, states: dict) -> None:
+        (self.bin / "squeue.txt").write_text("".join(f"{k}|{v}\n" for k, v in states.items()))
+
+    def acct(self, states: dict) -> None:
+        (self.bin / "sacct.txt").write_text("".join(f"{k}|{v}\n" for k, v in states.items()))
+
+    def calls(self) -> list[tuple[str, str, str]]:
+        log = self.bin / "sbatch_calls.log"
+        if not log.exists():
+            return []
+        return [tuple(line.split("\t")) for line in log.read_text().splitlines()]
+
+
+@pytest.fixture
+def fake_slurm(tmp_path, monkeypatch) -> FakeSlurm:
+    import os
+
+    bin_dir = tmp_path / "fake_slurm_bin"
+    bin_dir.mkdir()
+    for name, text in (("sbatch", FAKE_SBATCH), ("squeue", FAKE_LISTER.replace("{name}", "squeue")),
+                       ("sacct", FAKE_LISTER.replace("{name}", "sacct"))):
+        path = bin_dir / name
+        path.write_text(text)
+        path.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    return FakeSlurm(bin_dir)
+
+
+CLUSTER_EXECUTOR = """
+executors:
+  cluster:
+    kind: slurm
+    setup: |
+      echo setting up
+    python: python3
+    grace_seconds: 120
+    max_resubmits: 3
+    sbatch:
+      account: acct
+      partition: gpu
+      time: "4:00:00"
+      cpus_per_task: 4
+"""
+
+
+@pytest.fixture
+def slurm_project(project_dir):
+    from labmind.project import load_project
+
+    with open(project_dir / "labmind.yaml", "a", encoding="utf-8") as fh:
+        fh.write(CLUSTER_EXECUTOR)
+    return load_project(project_dir)

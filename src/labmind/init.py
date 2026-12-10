@@ -19,7 +19,7 @@ from labmind.util import atomic_write_text, slugify
 
 GENERATED_MARK = "<!-- labmind:generated"
 GITIGNORE_LINES = ["runs/", "data/", "literature_src/", "memory/.index/", "__pycache__/", ".venv*/"]
-KEEP_DIRS = ["memory/literature/papers", "memory/literature/techniques", "memory/experiments",
+KEEP_DIRS = ["memory/literature/papers", "memory/literature/techniques", "memory/experiments", "memory/issues",
              "memory/procedural/lessons", "memory/procedural/playbooks", "configs", "benchmarks"]
 
 
@@ -51,6 +51,10 @@ def init_project(root: str | Path = ".", name: str | None = None, upgrade_agents
                  claude: bool = True) -> dict[str, Any]:
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=True)
+    if not name and (root / "labmind.yaml").is_file():  # an existing project keeps its name
+        from labmind.config import load_yaml
+
+        name = str((load_yaml(root / "labmind.yaml") or {}).get("name") or "") or None
     name = name or slugify(root.name)
     values = {"name": name, "version": __version__}
     created: list[str] = []

@@ -20,6 +20,18 @@ from labmind.config import dump_yaml, loads_yaml
 _FRONT = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.S)
 _HEADING = re.compile(r"^(#{1,4})[ \t]+(.+?)[ \t]*#*[ \t]*$", re.M)
 
+# The fix workflow for an issue (the fix-issue skill): one step per phase, each ending with an update
+# to the user. ``labmind status`` and the issue's report show where each issue stands.
+ISSUE_PHASES: dict[str, str] = {
+    "evidence": "problem and evidence",
+    "literature": "fixes from the literature",
+    "testing": "fix experiments",
+    "selection": "best fix and memory update",
+    "final": "final model",
+    "done": "final report",
+}
+EXPERIMENT_STAGES = ["screening", "confirmation", "final"]
+
 # Directory (relative to a memory root), required fields and allowed values per type.
 TYPES: dict[str, dict[str, Any]] = {
     "paper": {
@@ -37,7 +49,8 @@ TYPES: dict[str, dict[str, Any]] = {
         "dir": "experiments",
         "required": ["id", "title", "status", "result", "hypothesis"],
         "enums": {"status": ["planned", "queued", "running", "completed", "failed", "abandoned"],
-                  "result": ["pending", "supported", "refuted", "inconclusive"]},
+                  "result": ["pending", "supported", "refuted", "inconclusive"],
+                  "stage": EXPERIMENT_STAGES},
     },
     "lesson": {
         "dir": "procedural/lessons",
@@ -49,6 +62,14 @@ TYPES: dict[str, dict[str, Any]] = {
         "dir": "procedural/playbooks",
         "required": ["id", "title", "status"],
         "enums": {"status": ["draft", "active", "deprecated"]},
+    },
+    "issue": {
+        "dir": "issues",
+        "required": ["id", "title", "status"],
+        "enums": {"status": ["open", "investigating", "mitigated", "resolved", "wontfix"],
+                  "severity": ["high", "medium", "low"],
+                  "phase": list(ISSUE_PHASES),
+                  "metric_mode": ["max", "min"]},
     },
     "agenda": {"dir": ".", "required": ["id"], "enums": {}},
 }

@@ -9,7 +9,9 @@ How training code (any framework) writes runs that labmind can track, resume, qu
 3. Log with `run.log("train", epoch=, step=, loss=, lr=, samples_per_s=)` every N steps and
    `run.log_eval("val", epoch=, step=, loss=, auc=, ...)` after each evaluation; metric names
    must match `primary_metric` in `labmind.yaml`. `run.event(name, ...)` for notable events.
-4. `run.heartbeat(epoch=<epochs completed>, step=<optimizer steps>)` regularly (throttled internally).
+4. `run.heartbeat(epoch=<epochs completed>, step=<optimizer steps>)` regularly (throttled internally),
+   at least every few minutes, also during long evaluations: from another machine (a cluster's
+   login node) the heartbeat is how labmind tells a live run from a dead one.
    Eval lines use the same convention: `epoch` = epochs completed when the evaluation ran.
 5. Checkpoint with `CheckpointManager(run.checkpoint_dir)`: model, optimizer, epoch, step,
    position within the epoch, early-stopping state, `capture_rng_state()`. On resume, restore
@@ -19,7 +21,9 @@ How training code (any framework) writes runs that labmind can track, resume, qu
    Exceptions: `run.finish("failed", reason=...)`, exit 1. Success: `run.finish("completed", summary)`, exit 0.
 7. Evaluations write `eval/<split>.json` (metrics, `checkpoint`, `evaluated_at`) and
    `eval/<split>_scores.npz` (arrays `y`, `score`) so paired tests and ensembles need no
-   re-inference. Test-split evaluations call `labmind.tracking.ledger.record_access`.
+   re-inference. Add what error analysis needs (row indices, and predictions or per-example
+   errors for structured outputs), so problems can be found without retraining
+   (`labmind guide diagnosis`). Test-split evaluations call `labmind.tracking.ledger.record_access`.
 8. `summary` should include: `params`, `device`, `samples_per_second`, `best` (metric, value,
    epoch), `epochs_completed`, `steps`.
 
@@ -57,4 +61,11 @@ run.finish("completed", summary={...})
 ```
 Data order must be a function of (seed, epoch), not of a global generator, so a resumed epoch
 replays the same batches. Keep `runtime.*` for settings that do not change results (device,
-log and checkpoint cadence, time budget): they are excluded from the run id.
+log and checkpoint cadence, time budget, data location on scratch disks): they are excluded
+from the run id.
+
+## On a cluster
+The same code runs unchanged under Slurm (`labmind guide hpc`). The job script stops a run
+with SIGTERM near the time limit, the graceful stop above, and resubmits it when it exits
+with code 3. Keep a checkpoint well under the executor's `grace_seconds`. `status.json` records
+the host and Slurm job automatically.

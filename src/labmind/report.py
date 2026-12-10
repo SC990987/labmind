@@ -246,21 +246,70 @@ def group_by_config(recs: Iterable[RunRecord]) -> list[list[RunRecord]]:
     return list(groups.values())
 
 
+def value_at_selection(rec: RunRecord, metric: str, split: str = "val", primary: str = "auc",
+                       mode: str = "max") -> float | None:
+    """``metric`` at the evaluation where ``primary`` is best: the checkpoint model selection keeps.
+
+    Reading a secondary metric at its own best epoch would pick a different checkpoint per metric and
+    flatter every one of them; this reads all metrics off the one model a run would deliver. Falls back
+    to ``eval/<split>.json`` (an evaluation of the saved checkpoint) when the metric is not logged per epoch.
+    """
+    chosen = None
+    for ev in rec.evals:
+        if ev.get("split", "val") != split:
+            continue
+        try:
+            p = float(ev[primary])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(p) and (chosen is None or (p > chosen[0] if mode == "max" else p < chosen[0])):
+            chosen = (p, ev)
+    candidates = [chosen[1]] if chosen is not None else []
+    candidates.append(rec.eval_files().get(split) or {})
+    for source in candidates:
+        if metric in source:
+            try:
+                value = float(source[metric])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                return value
+    return None
+
+
+def group_values(g: list[RunRecord], metric: str, split: str, mode: str,
+                 also: Iterable[str] = ()) -> dict[str, list[float]]:
+    """Per-seed values of a config group: the selected (best) primary metric, the extra metrics read at
+    that selection, and the primary metric on the test split where it was evaluated."""
+    out: dict[str, list[float]] = {"best": [b[0] for b in (r.best(metric, split, mode) for r in g) if b]}
+    for m in also:
+        out[m] = [v for v in (value_at_selection(r, m, split, metric, mode) for r in g) if v is not None]
+    out["test"] = [float(r.eval_files()["test"][metric]) for r in g
+                   if "test" in r.eval_files() and metric in r.eval_files()["test"]]
+    return out
+
+
 def compare_runs(recs: list[RunRecord], project: Project | None = None, bench_ref: Any = None,
-                 baseline: str | None = None) -> dict:
-    """Group runs by config (seeds pooled), show what differs, test against a baseline."""
+                 baseline: str | None = None, also: Iterable[str] = ()) -> dict:
+    """Group runs by config (seeds pooled), show what differs, test against a baseline.
+
+    ``also`` names further eval metrics (an issue's metric, say), each read at the checkpoint the primary
+    metric selects (:func:`value_at_selection`) and tested against the baseline like the primary metric.
+    """
     metric = project.primary_metric if project else "auc"
     split = project.primary_split if project else "val"
     mode = project.metric_mode if project else "max"
+    # "val_edge_auc" and "edge_auc" name the same metric: eval records keep the split apart
+    also = [m[len(split) + 1:] if m and m.startswith(f"{split}_") else m for m in also]
+    also = list(dict.fromkeys(m for m in also if m and m != metric))
     groups = group_by_config(recs)
     if not groups:
         return {"groups": []}
     diffs = diff_configs([g[0].config for g in groups]) if len(groups) > 1 else {}
     out_groups = []
     for label_i, g in enumerate(groups):
-        bests = [b[0] for b in (r.best(metric, split, mode) for r in g) if b]
-        tests = [float(r.eval_files()["test"][metric]) for r in g
-                 if "test" in r.eval_files() and metric in r.eval_files()["test"]]
+        vals = group_values(g, metric, split, mode, also)
+        bests, tests = vals["best"], vals["test"]
         out_groups.append({
             "label": chr(ord("A") + label_i) if label_i < 26 else str(label_i),
             "config_hash": g[0].config_hash,
@@ -269,6 +318,7 @@ def compare_runs(recs: list[RunRecord], project: Project | None = None, bench_re
             "states": dict(_count(r.state for r in g)),
             "seeds": [r.seed for r in g],
             "best": seed_summary(bests),
+            "also": {m: seed_summary(vals[m]) for m in also},
             "test": seed_summary(tests) if tests else None,
             "epochs": [r.epoch for r in g],
             "active_seconds_mean": float(np.mean([r.active_seconds for r in g if r.active_seconds] or [np.nan])),
@@ -284,14 +334,12 @@ def compare_runs(recs: list[RunRecord], project: Project | None = None, bench_re
     for grp in out_groups:
         if grp is base or not grp["best"].get("n") or not base["best"].get("n"):
             continue
-        b, o = base["best"], grp["best"]
-        if b["n"] > 1 and o["n"] > 1:
-            t = welch_test(b["mean"], b["std"], b["n"], o["mean"], o["std"], o["n"])
-        else:
-            t = {"diff": o["mean"] - b["mean"], "p": None}
-        tests.append({"group": grp["label"], "vs": base["label"], **t})
+        t = _difference(base["best"], grp["best"])
+        extra = {m: _difference(base["also"][m], grp["also"][m]) for m in also
+                 if base["also"][m].get("n") and grp["also"][m].get("n")}
+        tests.append({"group": grp["label"], "vs": base["label"], **t, "also": extra})
     result: dict[str, Any] = {"metric": f"{split}_{metric}", "mode": mode, "groups": out_groups,
-                              "baseline": base["label"], "tests": tests}
+                              "baseline": base["label"], "tests": tests, "also": [f"{split}_{m}" for m in also]}
     if project is not None and bench_ref:
         bm, entry = bmk.resolve(project, bench_ref)
         if bm and entry:
@@ -300,6 +348,13 @@ def compare_runs(recs: list[RunRecord], project: Project | None = None, bench_re
                 for grp in out_groups
             ]
     return result
+
+
+def _difference(b: dict, o: dict) -> dict[str, Any]:
+    """Difference of means o - b; Welch's test when both sides have two or more seeds."""
+    if b["n"] > 1 and o["n"] > 1:
+        return welch_test(b["mean"], b["std"], b["n"], o["mean"], o["std"], o["n"])
+    return {"diff": o["mean"] - b["mean"], "p": None}
 
 
 def _count(items: Iterable[str]) -> dict[str, int]:
@@ -325,25 +380,35 @@ def format_compare(res: dict) -> str:
         for k in g["differs"]:
             if k not in diff_keys:
                 diff_keys.append(k)
-    header = ["grp", "config", "experiment", "n", "states", f"best {res['metric']}", "test", "epochs", "time/run"]
-    header += diff_keys
+    also = list(res["groups"][0].get("also", {}))
+    split = res["metric"].split("_", 1)[0]
+    header = ["grp", "config", "experiment", "n", "states", f"best {res['metric']}"]
+    header += [f"{split}_{m} @sel" for m in also] + ["test", "epochs", "time/run"] + diff_keys
     rows = []
     for g in res["groups"]:
         states = ",".join(f"{k}:{v}" for k, v in g["states"].items())
         epochs = [e for e in g["epochs"] if e is not None]
         rows.append([
             g["label"], g["config_hash"][:8], ",".join(g["experiments"])[:28], g["best"].get("n", 0), states,
-            _fmt_summary(g["best"]), _fmt_summary(g["test"]),
+            _fmt_summary(g["best"])] + [_fmt_summary(g["also"].get(m)) for m in also] + [_fmt_summary(g["test"]),
             f"{min(epochs)}-{max(epochs)}" if epochs and min(epochs) != max(epochs) else (epochs[0] if epochs else "-"),
             fmt_duration(g["active_seconds_mean"]),
         ] + [format_value(g["differs"].get(k), 24) for k in diff_keys])
     lines = [table(rows, header)]
     for t in res.get("tests", []):
-        p = t.get("p")
-        lines.append(f"{t['group']} vs {t['vs']}: diff {t['diff']:+.5f}" + (f" (Welch p={p:.3g})" if p is not None else " (single seed: no test)"))
+        lines.append(f"{t['group']} vs {t['vs']}: {res['metric']} " + _fmt_diff(t))
+        for m, d in (t.get("also") or {}).items():
+            lines.append(f"{t['group']} vs {t['vs']}: {split}_{m} @sel " + _fmt_diff(d))
+    if also:
+        lines.append(f"@sel: read at the evaluation where {res['metric']} is best (the checkpoint selection keeps)")
     for b in res.get("benchmark", []) or []:
         lines.append(f"[{b['group']}] " + _format_bench(b))
     return "\n".join(lines)
+
+
+def _fmt_diff(t: dict) -> str:
+    p = t.get("p")
+    return f"diff {t['diff']:+.5f}" + (f" (Welch p={p:.3g})" if p is not None else " (single seed: no test)")
 
 
 def leaderboard(project: Project, top: int = 10, recs: list[RunRecord] | None = None) -> dict:

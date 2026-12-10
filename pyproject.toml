@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "labmind"
-version = "0.1.0"
+version = "0.2.0"
 description = "An agentic machine-learning research loop: reproducible runs, experiment analysis, and literature/experiment/procedural memory."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
-keywords = ["machine learning", "research agent", "experiment tracking", "reproducibility", "arxiv"]
+keywords = ["machine learning", "research agent", "experiment tracking", "reproducibility", "arxiv", "slurm", "hpc"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
@@ -25,6 +25,7 @@ dependencies = ["numpy>=1.24", "pyyaml>=6.0"]
 
 [project.optional-dependencies]
 torch = ["torch>=2.2"]
+plots = ["matplotlib>=3.7"]
 dev = ["pytest>=7"]
 
 [project.scripts]

@@ -20,10 +20,16 @@ specific question the reports cannot answer.
    bad data), resumes (check the curve is continuous across them).
 6. **Cost**: samples per second against earlier runs; a drop points at data loading,
    evaluation frequency or device fallbacks.
+7. **Where it fails**: break the validation error down by input region, target, subgroup or
+   condition (`labmind guide diagnosis`). A slice far worse than the mean is a problem to
+   record as an issue; it says more about what to try next than the aggregate does.
 
 ## Decide whether a difference is real
 - Over seeds: `labmind compare` runs Welch's test between config groups. Need ≥2 seeds per
   group; report mean ± std and the difference with its p-value.
+- On a second metric: `labmind compare <runs> --also <metric>` (repeatable) adds the metric
+  read at the evaluation where the primary metric is best, which is the checkpoint the run
+  keeps, so a fix's effect on an issue metric is measured on the model that would ship.
 - On the same evaluation events: `labmind delong <run_a> <run_b> --split val` (paired; far
   more sensitive than unpaired comparisons). Requires saved scores.
 - Ensembles: `labmind ensemble <runs> --split val`.
@@ -39,4 +45,8 @@ specific question the reports cannot answer.
    status; deprecate lessons the result contradicts (with `deprecated_reason`).
 3. Troubleshooting: when something broke and was fixed, write a pitfall or troubleshooting
    lesson with the symptom, cause and fix; the next project will hit it too.
-4. Agenda: current best, decision log line, re-ranked next steps.
+4. Issues: open one for each new problem with its evidence; update linked issues with the
+   result (resolved, mitigated, or still open with what was learned).
+5. Agenda: current best, open issues, decision log line, re-ranked next steps.
+6. Report: `labmind writeup <id>` for the issue or experiment the runs belong to, then the
+   sections the new results change (`labmind guide reporting`).

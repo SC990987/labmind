@@ -10,9 +10,39 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from labmind.config import flatten, load_yaml
-from labmind.util import iter_jsonl, parse_iso, pid_alive, read_json
+from labmind.util import host_id, iter_jsonl, parse_iso, pid_alive, read_json
 
+# A run marked running whose heartbeat is older than this is stale. On the
+# training host a dead process makes it stale at once; from another machine
+# (a cluster login node looking at a compute node's run) the heartbeat is the
+# only signal, so training code must heartbeat at least every few minutes.
 STALE_AFTER_SECONDS = 30 * 60
+
+
+def heartbeat_age(status: dict) -> float:
+    """Seconds since ``status.json`` was last updated (inf if unknown)."""
+    updated = parse_iso(status.get("updated_at"))
+    return (time.time() - updated.timestamp()) if updated else math.inf
+
+
+def owner_alive(status: dict, check_scheduler: bool = False) -> bool | None:
+    """Is the process recorded in a run's ``status.json`` still alive?
+
+    True or False when that can be told from here: on the same host by its
+    pid; with ``check_scheduler``, by the state of the recorded Slurm job
+    (when ``squeue`` is available). None when the process lives on another
+    host and cannot be checked: callers then go by the heartbeat age.
+    Status files written before hosts were recorded count as local.
+    """
+    host = status.get("host_id")
+    if not host or host == host_id():
+        return pid_alive(status.get("pid"))
+    job = status.get("slurm_job_id")
+    if check_scheduler and job:
+        from labmind.slurm import job_active
+
+        return job_active(str(job))
+    return None
 
 
 def parse_metrics(path: Path) -> tuple[list[dict], list[dict], list[dict]]:
@@ -68,12 +98,11 @@ class RunRecord:
 
     @property
     def state(self) -> str:
-        """Run state; ``stale`` for a run marked running whose process is gone."""
+        """Run state; ``stale`` for a run marked running whose process is gone
+        (or, on another host, whose heartbeat stopped)."""
         state = self.status.get("state", "unknown")
         if state == "running":
-            updated = parse_iso(self.status.get("updated_at"))
-            age = (time.time() - updated.timestamp()) if updated else math.inf
-            if not pid_alive(self.status.get("pid")) or age > STALE_AFTER_SECONDS:
+            if owner_alive(self.status) is False or heartbeat_age(self.status) > STALE_AFTER_SECONDS:
                 return "stale"
         return state
 

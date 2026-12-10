@@ -107,3 +107,51 @@ def test_cli_outside_a_project(tmp_path, monkeypatch, capsys):
     assert code == 1 and "labmind.yaml" in err
     code, out, _ = run_cli(capsys, "guide", "rigor")
     assert code == 0 and "test" in out.lower()
+
+
+def test_init_installs_kickoff_and_issue_memory(tmp_path):
+    from labmind.guide import get_topic, list_topics
+
+    root = tmp_path / "fresh"
+    res = init_project(root)
+    assert ".claude/skills/kickoff/SKILL.md" in res["created"]
+    assert (root / "memory" / "issues").is_dir()
+    assert "executor: local" in (root / "labmind.yaml").read_text()
+    topics = [t["topic"] for t in list_topics()]
+    for topic in ("kickoff", "diagnosis", "hpc"):
+        assert topic in topics and get_topic(topic).startswith("# ")
+
+
+def test_init_installs_the_fix_workflow_and_report_guides(tmp_path):
+    from labmind.guide import get_topic, list_topics
+
+    root = tmp_path / "fresh"
+    res = init_project(root)
+    for rel in (".claude/skills/fix-issue/SKILL.md", ".claude/agents/reference-checker.md"):
+        assert rel in res["created"] and GENERATED_MARK in (root / rel).read_text()
+    skill = (root / ".claude/skills/fix-issue/SKILL.md").read_text()
+    assert "{{" not in skill and "Issue <id>, step <k> of 6" in skill
+    claude_md = (root / "CLAUDE.md").read_text()
+    assert "fix-issue" in claude_md and "reference-checker" in claude_md and "labmind writeup" in claude_md
+    topics = [t["topic"] for t in list_topics()]
+    for topic in ("reporting", "writing"):
+        assert topic in topics and get_topic(topic).startswith("# ")
+    for topic in topics:  # every guide is reachable and has a one-line summary
+        assert next(t["summary"] for t in list_topics() if t["topic"] == topic)
+
+
+def test_cli_writeup_and_lit_verify(project_dir, capsys):
+    from labmind.memory.store import MemoryStore
+    from labmind.project import load_project
+
+    store = MemoryStore.for_project(load_project(project_dir))
+    issue = store.new("issue", "Edge AUC lags", {"severity": "high"})
+    code, out, _ = run_cli(capsys, "writeup", issue.id, "--no-figures")
+    assert code == 0 and f"reports/{issue.path.stem}/README.md" in out and "still to write" in out
+    assert (project_dir / "reports" / "README.md").is_file()
+    code, out, _ = run_cli(capsys, "--json", "writeup", "--no-figures")  # refresh every report
+    assert code == 0 and json.loads(out)
+    code, out, _ = run_cli(capsys, "lit", "verify")
+    assert code == 0 and "nothing to check" in out
+    code, out, _ = run_cli(capsys, "lit", "verify", "arxiv:9999.99999", "--doi-source", "none")
+    assert code == 1 and "NO CARD arxiv:9999.99999" in out

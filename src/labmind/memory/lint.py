@@ -17,6 +17,7 @@ from labmind.memory.runlog import read_runlog
 from labmind.memory.store import MemoryStore
 
 _EXP_REF = re.compile(r"^(?:[\w.-]+:)?E\d{3,}")
+_ISSUE_REF = re.compile(r"^I\d{3,}-")
 PAPER_SECTIONS_WHEN_READ = ("Claims", "Training protocol", "Published results", "Ambiguities")
 
 
@@ -41,7 +42,7 @@ def lint(store: MemoryStore, project=None) -> list[Issue]:
             continue
         if not doc.meta.get("type"):
             rel = path.parent.name
-            if rel in ("papers", "techniques", "lessons", "playbooks", "experiments"):
+            if rel in ("papers", "techniques", "lessons", "playbooks", "experiments", "issues"):
                 issues.append(Issue("warning", str(path), "no front matter 'type' (file is invisible to search)"))
             continue
         docs.append(doc)
@@ -56,7 +57,7 @@ def lint(store: MemoryStore, project=None) -> list[Issue]:
     run_ids = {r.get("run_id") for r in read_runlog(project)} if project is not None else set()
     if project is not None and project.runs_dir.is_dir():
         for exp_dir in project.runs_dir.iterdir():
-            if exp_dir.is_dir():
+            if exp_dir.is_dir() and not exp_dir.name.startswith(("_", ".")):
                 run_ids.update(f"{exp_dir.name}/{d.name}" for d in exp_dir.iterdir() if d.is_dir())
 
     for doc in docs:
@@ -82,6 +83,8 @@ def lint(store: MemoryStore, project=None) -> list[Issue]:
                         issues.append(Issue("error", p, f"{field}: unknown run {rid!r}"))
                 elif _EXP_REF.match(ref) and ":" not in ref and doc.scope == "project" and ref not in all_ids:
                     issues.append(Issue("error", p, f"{field}: unknown experiment {ref!r}"))
+                elif _ISSUE_REF.match(ref) and doc.scope == "project" and ref not in all_ids:
+                    issues.append(Issue("error", p, f"{field}: unknown issue {ref!r}"))
                 elif ref.startswith("arxiv:") and ref not in all_ids and field == "evidence":
                     issues.append(Issue("warning", p, f"{field}: {ref} has no paper card"))
 
@@ -111,6 +114,35 @@ def lint(store: MemoryStore, project=None) -> list[Issue]:
                 issues.append(Issue("warning", p, "queued experiment without 'queue' file"))
             if not str(doc.meta.get("hypothesis") or "").strip():
                 issues.append(Issue("warning", p, "empty hypothesis"))
+            check_refs("sources")
+        elif doc.type == "issue":
+            check_refs("evidence")
+            for ref in doc.meta.get("experiments") or []:
+                if doc.scope == "project" and str(ref) not in all_ids:
+                    issues.append(Issue("error", p, f"experiments: unknown experiment {ref!r}"))
+            status = doc.meta.get("status")
+            if status in ("mitigated", "resolved") and not doc.meta.get("experiments"):
+                issues.append(Issue("error", p, f"status '{status}' needs the experiment(s) that showed it "
+                                                "in 'experiments'"))
+            if status == "wontfix" and not doc.meta.get("reason"):
+                issues.append(Issue("warning", p, "wontfix issue without 'reason'"))
+            if status in ("open", "investigating") and not doc.meta.get("evidence"):
+                issues.append(Issue("warning", p, "issue without evidence (runs or experiments where it shows)"))
+            phase = doc.meta.get("phase")
+            if phase in ("testing", "selection", "final", "done") and not doc.meta.get("experiments"):
+                issues.append(Issue("error", p, f"phase '{phase}' needs the fix experiments in 'experiments'"))
+            if phase in ("final", "done") and doc.scope == "project":
+                stages = [(store.get(str(e), "project") or None) for e in doc.meta.get("experiments") or []]
+                if not any(e is not None and e.meta.get("stage") == "final" for e in stages):
+                    issues.append(Issue("warning", p, f"phase '{phase}' but none of its experiments has stage: final"))
+            if phase == "done" and status in ("open", "investigating"):
+                issues.append(Issue("warning", p, "phase 'done' but status is still "
+                                                  f"'{status}': set resolved, mitigated or wontfix"))
+            if phase and project is not None and doc.scope == "project":
+                from labmind.memory.store import file_stem
+
+                if not (project.reports_dir / file_stem(doc.id) / "README.md").is_file():
+                    issues.append(Issue("warning", p, f"no report yet: labmind writeup {doc.id}"))
         elif doc.type == "technique":
             check_refs("evidence")
         elif doc.type == "paper":

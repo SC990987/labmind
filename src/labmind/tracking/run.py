@@ -4,7 +4,7 @@ writing this layout; every labmind analysis tool reads only this layout::
     <runs>/<experiment>/<confighash>-s<seed>/
         config.yaml      resolved config (after extends and overrides)
         meta.json        run id, config source, overrides, code version, environment
-        status.json      state, progress, heartbeat, pid, active time
+        status.json      state, progress, heartbeat, owner (pid, host id, Slurm job), active time
         metrics.jsonl    one JSON object per line: kind = train | eval | event
         summary.json     final summary written by the training code
         code.diff        uncommitted changes when the run started (if any)
@@ -16,6 +16,13 @@ The run id is ``<experiment>/<confighash>-s<seed>``: a pure function of the
 config, so launching the same config and seed again resumes (or skips) the
 same run instead of starting a duplicate. That is what makes queues
 idempotent and safe to restart after an interruption.
+
+``status.json`` names the process training the run: its pid, a hash of its
+hostname (``host_id``) and, under Slurm, the job id and node. Liveness is
+checked by pid on the same host and by heartbeat (or the Slurm job state)
+from anywhere else, so a run on a cluster node is safe to inspect, queue and
+resume from the login node. These fields stay in the run directory; they
+never reach the git-tracked run records.
 
 ``metrics.jsonl`` lines carry ``kind``, ``t`` (unix time), ``epoch`` and
 ``step`` plus metric fields; eval lines also carry ``split``. When a run
@@ -34,10 +41,11 @@ from typing import Any, Iterable
 from labmind.config import config_hash, dump_yaml, load_yaml, semantic_part
 from labmind.project import Project, find_project
 from labmind.tracking import env as envmod
+from labmind.tracking.runs import STALE_AFTER_SECONDS, heartbeat_age, owner_alive
 from labmind.util import (
     append_jsonl,
     canonical_json,
-    pid_alive,
+    host_id,
     read_json,
     slugify,
     utcnow_iso,
@@ -58,6 +66,43 @@ class RunLocked(RunError):
 
 class RunFinished(RunError):
     """The run already ended in a state that ``resume`` does not reopen."""
+
+
+def owner_fields() -> dict[str, Any]:
+    """Who is training: pid, host id and, under Slurm, job id and node."""
+    out: dict[str, Any] = {"pid": os.getpid(), "host_id": host_id()}
+    job = os.environ.get("SLURM_JOB_ID")
+    if job:
+        out["slurm_job_id"] = job
+        out["slurm_node"] = os.environ.get("SLURMD_NODENAME")
+    return out
+
+
+def _owned_elsewhere(status: dict) -> str | None:
+    """Why a run marked running belongs to another live process, or None if it does not.
+
+    Same host: the recorded pid is alive. Another host: the recorded Slurm job
+    is still active, or (no scheduler to ask) the heartbeat is fresh. A Slurm
+    job restarted under its own id (requeue) takes its run over: Slurm never
+    runs two instances of one job.
+    """
+    if status.get("pid") == os.getpid() and status.get("host_id", host_id()) == host_id():
+        return None
+    job = status.get("slurm_job_id")
+    if job and str(job) == os.environ.get("SLURM_JOB_ID"):
+        return None
+    alive = owner_alive(status, check_scheduler=True)
+    where = f"process {status.get('pid')}"
+    if status.get("host_id") and status.get("host_id") != host_id():
+        where += f" on another host ({status.get('slurm_node') or status.get('host_id')})"
+    if job:
+        where += f", Slurm job {job}"
+    if alive is None:
+        age = heartbeat_age(status)
+        if age < STALE_AFTER_SECONDS:
+            return f"{where}; heartbeat {int(age)} s ago"
+        return None
+    return where if alive else None
 
 
 def run_location(cfg: dict, runs_dir: str | Path) -> tuple[str, str, Path]:
@@ -164,9 +209,10 @@ class Run:
                 f"run {run_id} ended as '{state}' ({status.get('reason')}); "
                 "fix the cause and retry explicitly (retry_failed / --retry-failed)"
             )
-        if state == "running" and status.get("pid") != os.getpid() and pid_alive(status.get("pid")):
+        owner = _owned_elsewhere(status) if state == "running" else None
+        if owner:
             raise RunLocked(
-                f"run {run_id} is being trained by live process {status.get('pid')}; "
+                f"run {run_id} is being trained by {owner}; "
                 f"if that is wrong, set state to 'interrupted' in {path / 'status.json'}"
             )
 
@@ -174,9 +220,10 @@ class Run:
         if canonical_json(semantic_part(stored)) != canonical_json(semantic_part(cfg)):
             raise RunError(f"config of {run_id} differs from the stored config (hash collision?)")
 
+        owner = owner_fields()
         resume_info = {
             "at": utcnow_iso(),
-            "pid": os.getpid(),
+            **owner,
             "previous_state": state,
             "argv": sys.argv[:],
             "runtime": cfg.get("runtime"),
@@ -188,9 +235,11 @@ class Run:
             for key in ("state", "stop_reason"):
                 summary.pop(key, None)
             write_json(path / "summary.json", summary)
+        for key in ("slurm_job_id", "slurm_node"):  # the previous segment's job, if any
+            status.pop(key, None)
         status.update(
             state="running",
-            pid=os.getpid(),
+            **owner,
             updated_at=utcnow_iso(),
             resumes=int(status.get("resumes", 0)) + 1,
             reason=None,
@@ -230,7 +279,7 @@ class Run:
             "state": "running",
             "started_at": now,
             "updated_at": now,
-            "pid": os.getpid(),
+            **owner_fields(),
             "epoch": 0,
             "step": 0,
             "resumes": 0,

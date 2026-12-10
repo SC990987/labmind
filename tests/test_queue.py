@@ -1,6 +1,14 @@
+import json
+import os
 import textwrap
 
-from labmind.queue import expand_jobs, load_queue, queue_status, run_queue
+import pytest
+
+from labmind.memory.runlog import read_runlog
+from labmind.memory.store import MemoryStore
+from labmind.queue import QueueError, expand_jobs, format_reset, load_queue, queue_status, reset_queue, run_queue
+from labmind.tracking.runs import select_runs
+from labmind.util import utcnow_iso
 
 
 def write_queue(project_dir, name="q1", body=None):
@@ -61,3 +69,35 @@ def test_dry_run_runs_nothing(project, project_dir, train_script, capsys):
     assert run_queue(project, q, dry_run=True) == 0
     assert "train.py --config configs/base.yaml --seed 1" in capsys.readouterr().out
     assert queue_status(project, q)["counts"] == {"pending": 3}
+
+
+def test_reset_archives_runs_and_their_records(project, project_dir, train_script):
+    q = write_queue(project_dir)
+    assert run_queue(project, q) == 0
+    jobs = queue_status(project, q)["jobs"]
+    MemoryStore.for_project(project).new("experiment", "Widths", {"hypothesis": "h", "runs": [jobs[0]["run_id"]]})
+    plan = reset_queue(project, q)
+    assert not plan["done"] and len(plan["runs"]) == 3 and plan["references"][0]["id"] == "E001-widths"
+    assert "add --yes" in format_reset(plan) and queue_status(project, q)["counts"] == {"completed": 3}
+    res = reset_queue(project, q, yes=True)
+    assert res["done"] and res["records_removed"] == 3 and "starts these runs from scratch" in format_reset(res)
+    assert queue_status(project, q)["counts"] == {"pending": 3}
+    archive = project_dir / res["archive"]
+    assert (archive / jobs[0]["run_id"] / "meta.json").is_file()
+    assert len((archive / "runs.jsonl").read_text().splitlines()) == 3
+    assert read_runlog(project) == [] and select_runs(project.runs_dir) == []
+    assert run_queue(project, q, only=[0]) == 0  # the queue starts over
+    assert queue_status(project, q)["counts"] == {"completed": 1, "pending": 2}
+
+
+def test_reset_refuses_a_live_run(project, project_dir, train_script):
+    q = write_queue(project_dir)
+    run_queue(project, q, only=[0])
+    run_dir = project_dir / "runs" / queue_status(project, q)["jobs"][0]["run_id"]
+    status = json.loads((run_dir / "status.json").read_text())
+    status.update(state="running", pid=os.getppid(), updated_at=utcnow_iso())
+    (run_dir / "status.json").write_text(json.dumps(status))
+    with pytest.raises(QueueError, match="active"):
+        reset_queue(project, q, yes=True)
+    assert run_dir.is_dir()
+    assert reset_queue(project, q, only=[1, 2], yes=True)["runs"] == []  # nothing else to move

@@ -87,3 +87,71 @@ def test_promote_and_adopt(store, project, isolated_home):
         store.promote("keep-data-on-the-gpu")
     with pytest.raises(MemoryError_, match="only lessons"):
         store.promote(store.new("experiment", "Not promotable").id)
+
+
+def test_issues_are_numbered_linted_and_shown(store, project):
+    from labmind.status import format_status, project_status
+
+    a = store.new("issue", "Minority class recall collapses", {"severity": "medium"})
+    assert a.id == "I001-minority-class-recall-collapses" and a.path.parent.name == "issues"
+    b = store.new("issue", "Validation loss spikes", {"severity": "low"})
+    assert b.id.startswith("I002-")
+    exp = store.new("experiment", "Class weights", {"hypothesis": "h", "sources": [a.id, "I099-missing"]})
+    store.update(a.id, {"status": "resolved", "evidence": [exp.id]})
+
+    def messages():
+        return {(i.level, i.message) for i in lint(store, project)}
+
+    found = messages()
+    assert ("error", "status 'resolved' needs the experiment(s) that showed it in 'experiments'") in found
+    assert ("error", "sources: unknown issue 'I099-missing'") in found
+    assert ("warning", "issue without evidence (runs or experiments where it shows)") in found
+    store.update(a.id, {"experiments": [exp.id]})
+    assert not any("needs the experiment" in m for _, m in messages())
+    with pytest.raises(DocumentError, match="use one of"):
+        store.update(b.id, {"status": "fixed"})
+    c = store.new("issue", "Calibration drifts", {"severity": "high"})
+    st = project_status(project)
+    assert [i["id"] for i in st["issues"]] == [c.id, b.id]  # open ones, most severe first
+    assert "open issues (2):" in format_status(st)
+    assert search_project(project, "minority recall", types=["issue"])[0]["id"] == a.id
+
+
+def test_fix_workflow_phase_rules_and_status(store, project):
+    from labmind.status import format_status, project_status
+
+    issue = store.new("issue", "Edge AUC lags", {"severity": "high", "evidence": ["E001-x"]})
+    assert issue.meta["phase"] == "evidence" and issue.meta.get("metric") is None
+    with pytest.raises(DocumentError, match="use one of"):
+        store.update(issue.id, {"phase": "thinking"})
+    with pytest.raises(DocumentError, match="use one of"):
+        store.update(issue.id, {"metric_mode": "biggest"})
+    with pytest.raises(DocumentError, match="use one of"):
+        store.new("experiment", "Bad stage", {"stage": "pilot"})
+
+    def messages():
+        return {(i.level, i.message) for i in lint(store, project) if i.path == str(issue.path)}
+
+    assert ("warning", f"no report yet: labmind writeup {issue.id}") in messages()
+    store.update(issue.id, {"phase": "testing"})
+    assert ("error", "phase 'testing' needs the fix experiments in 'experiments'") in messages()
+    screen = store.new("experiment", "Fix A", {"stage": "screening", "hypothesis": "h"})
+    store.update(issue.id, {"phase": "done", "experiments": [screen.id], "status": "investigating"})
+    found = messages()
+    assert ("warning", "phase 'done' but none of its experiments has stage: final") in found
+    assert ("warning", "phase 'done' but status is still 'investigating': set resolved, mitigated or wontfix") in found
+    final = store.new("experiment", "Final model", {"stage": "final", "hypothesis": "h"})
+    store.update(issue.id, {"experiments": [screen.id, final.id], "status": "resolved", "evidence": [screen.id]})
+    report = project.reports_dir / issue.path.stem / "README.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("# report\n")
+    assert messages() == set()
+
+    # a resolved issue whose study is still running stays on the status list, with its step
+    store.update(issue.id, {"phase": "final"})
+    st = project_status(project)
+    row = next(i for i in st["issues"] if i["id"] == issue.id)
+    assert (row["step"], row["step_name"]) == (5, "final model")
+    assert "(step 5/6: final model)" in format_status(st)
+    store.update(issue.id, {"phase": "done"})
+    assert issue.id not in [i["id"] for i in project_status(project)["issues"]]

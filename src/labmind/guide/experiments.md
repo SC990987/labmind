@@ -5,7 +5,9 @@ Hypotheses with decision rules, cheap screening before expensive confirmation, a
 `labmind memory new experiment --title "<what changes>" --set hypothesis="<prediction>"`.
 Write the decision rule before results exist, e.g. "adopt if mean validation AUC over 3
 seeds exceeds the baseline by more than twice the baseline's seed std". Link `sources`
-(papers, lessons) and `baseline` (experiment or run id).
+(papers, lessons, the issue it addresses) and `baseline` (experiment or run id). An experiment
+that tests a fix for an issue states its rule on the metric that showed the problem and on
+the primary metric, and records its `stage` (`screening`, `confirmation` or `final`).
 
 ## Change one thing
 Compare against a baseline that differs only in the factor under test. When several factors
@@ -39,10 +41,15 @@ runs:
     seeds: [1, 2]
     overrides: ["model.widths=[300,300,300,300,300]"]
     note: H3 screening
+    record: E004-depth
 ```
 - Overrides use the CLI grammar: `key=value` (must exist), `+key=value` (new key), `~key` (delete).
+- `record` names the experiment record the entry's runs belong to. Reports and the experiment's
+  run list use it to group runs, so give every entry one when a queue tests several arms.
 - Run ids depend only on config and seed: rerunning a queue skips finished runs and resumes
   interrupted ones. Changing code does not change run ids; use a new `experiment.name` when
   code changes alter what a config means.
 - Validate before handing off: `labmind queue run <file> --dry-run`, a smoke run of each
   new config, and the project's tests.
+- On a cluster, add `executor:` and `resources:` (sbatch options such as `time`, `mem`, `gres`)
+  to the queue; `labmind guide hpc`.

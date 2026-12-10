@@ -18,7 +18,7 @@ from typing import Any, Callable
 from labmind import __version__, api
 from labmind.util import fmt_duration, fmt_float, json_default, table
 
-MEMORY_TYPES = ["paper", "technique", "experiment", "lesson", "playbook", "agenda"]
+MEMORY_TYPES = ["paper", "technique", "experiment", "issue", "lesson", "playbook", "agenda"]
 
 
 @dataclass
@@ -136,8 +136,39 @@ def cmd_report(a) -> Out:
 def cmd_compare(a) -> Out:
     from labmind.report import format_compare
 
-    res = api.compare(a.project, a.selectors, benchmark=a.benchmark, baseline=a.baseline)
+    res = api.compare(a.project, a.selectors, benchmark=a.benchmark, baseline=a.baseline, also=a.also or ())
     return Out(res, format_compare(res))
+
+
+def cmd_writeup(a) -> Out:
+    res = api.writeup(a.ids, figures=not a.no_figures, project_dir=a.project)
+    lines = []
+    for r in res["reports"]:
+        head = f"{r['report']} ({'created' if r['created'] else 'refreshed'}; {r['type']} {r['id']}"
+        if r.get("phase"):
+            from labmind.memory.documents import ISSUE_PHASES
+
+            names = list(ISSUE_PHASES)
+            if r["phase"] in names:
+                head += f", step {names.index(r['phase']) + 1} of {len(names)}: {ISSUE_PHASES[r['phase']]}"
+        lines.append(head + ")")
+        figs = [f for f in r["files"] if f.endswith(".png")]
+        if figs:
+            lines.append("  figures: " + ", ".join(f.rsplit("/", 1)[-1] for f in figs) + " (each also as PDF)")
+        tables = sorted({f.rsplit("/", 1)[-1].rsplit(".", 1)[0] for f in r["files"] if "/tables/" in f})
+        if tables:
+            lines.append("  tables: " + ", ".join(f"tables/{t}.csv|md|tex" for t in tables))
+        if any(f.endswith("references.bib") for f in r["files"]):
+            lines.append("  references.bib written")
+        if r["to_write"]:
+            lines.append("  still to write: " + "; ".join(r["to_write"]))
+        lines += [f"  citation: {c}" for c in r["citations"]]
+        lines += [f"  style: {f}" for f in r["style"]]
+        lines += [f"  ! {w}" for w in r["warnings"]]
+    if not res["reports"]:
+        lines.append("no reports yet: labmind writeup <issue or experiment id>")
+    lines.append(f"index: {res['index']}")
+    return Out(res, "\n".join(lines))
 
 
 def cmd_leaderboard(a) -> Out:
@@ -171,17 +202,33 @@ def cmd_ensemble(a) -> Out:
 
 
 # ---------------------------------------------------------------- queues and ledger
+def _indices(text: str | None) -> list[int] | None:
+    if not text:
+        return None
+    try:
+        return [int(x) for x in text.split(",") if x.strip()]
+    except ValueError as exc:
+        raise UsageError(f"--only takes job indices separated by commas, e.g. 0,2 (got {text!r})") from exc
+
+
 def cmd_queue_run(a) -> Out:
-    only = [int(x) for x in a.only.split(",")] if a.only else None
+    only = _indices(a.only)
     if a.json:
         res = api.queue_run(a.file, dry_run=a.dry_run, retry_failed=a.retry_failed, keep_going=a.keep_going,
-                            notify=a.notify, only=only, project_dir=a.project)
+                            notify=a.notify, only=only, executor=a.executor, project_dir=a.project)
         return Out(res, None, res["exit_code"])
     from labmind.queue import run_queue
 
     code = run_queue(_project_obj(a), a.file, dry_run=a.dry_run, retry_failed=a.retry_failed,
-                     keep_going=a.keep_going, notify=a.notify, only=only)
+                     keep_going=a.keep_going, notify=a.notify, only=only, executor=a.executor)
     return Out(None, None, code)
+
+
+def cmd_queue_reset(a) -> Out:
+    from labmind.queue import format_reset
+
+    res = api.queue_reset(a.file, only=_indices(a.only), yes=a.yes, project_dir=a.project)
+    return Out(res, format_reset(res))
 
 
 def cmd_queue_status(a) -> Out:
@@ -202,6 +249,51 @@ def cmd_queue_list(a) -> Out:
             rows.append([q["name"], ", ".join(f"{k} {v}" for k, v in sorted(q["counts"].items())),
                          fmt_duration(rem) if rem is not None else "?", _clip(q.get("description"), 60)])
     return Out(res, table(rows, ["queue", "jobs", "left", "description"]) if rows else "no queue files")
+
+
+def cmd_executors(a) -> Out:
+    res = api.executors(a.project)
+    rows = []
+    for e in res["executors"]:
+        if e["kind"] == "slurm":
+            opts = ", ".join(f"{k}={v}" for k, v in e["sbatch"].items()) or "cluster defaults"
+            setup = len([ln for ln in e["setup"].splitlines() if ln.strip()])
+            detail = (f"{opts}; setup {setup} line(s); python {e['python'] or '(this interpreter)'}; "
+                      f"grace {e['grace_seconds']} s, up to {e['max_resubmits']} resubmissions")
+        else:
+            detail = e["description"] or "this machine"
+        rows.append([e["name"] + (" *" if e["name"] == res["default"] else ""), e["kind"], detail])
+    lines = [table(rows, ["executor", "kind", "settings"]), f"* default for queues ({res['default']})"]
+    lines.append("sbatch: " + ("available on this machine" if res["sbatch_available"]
+                               else "not found here (submit from the cluster's login node)"))
+    return Out(res, "\n".join(lines))
+
+
+def cmd_job_submit(a) -> Out:
+    options: dict[str, Any] = {}
+    for item in a.sbatch or []:
+        key, eq, value = item.partition("=")
+        if not key.strip():
+            raise UsageError(f"--sbatch takes KEY=VALUE (or KEY for a bare flag), got {item!r}")
+        options[key.strip()] = value if eq else True
+    res = api.job_submit(a.cmd, executor=a.executor, name=a.name, options=options or None, time=a.time,
+                         write=a.write, dry_run=a.dry_run, project_dir=a.project)
+    if res.get("text") is not None:
+        return Out(res, res["text"].rstrip())
+    if not res["submitted"]:
+        return Out(res, f"wrote {res['script']} (not submitted; submit it with: sbatch {res['script']})")
+    return Out(res, f"submitted job {res['job_id']} ({res['name']}, executor {res['executor']}): "
+                    f"script {res['script']}, log {res['log']}")
+
+
+def cmd_job_list(a) -> Out:
+    res = api.job_list(n=a.n, project_dir=a.project)
+    rows = [[(r.get("at") or "")[:16], r["job_id"], r["state"] or "?", r["kind"], _clip(r["name"], 60),
+             r.get("log") or ""] for r in res["jobs"]]
+    text = table(rows, ["submitted", "job", "state", "kind", "name", "log"]) if rows else "no Slurm jobs submitted yet"
+    if rows and not res["slurm_available"]:
+        text += "\n(states unknown: no Slurm tools on this machine)"
+    return Out(res, text)
 
 
 def cmd_test_ledger(a) -> Out:
@@ -356,6 +448,33 @@ def cmd_lit_references(a) -> Out:
     return Out(res, _format_cited(res, "references"))
 
 
+def cmd_lit_verify(a) -> Out:
+    res = api.lit_verify(a.ids, report=a.report, doi_source=a.doi_source, project_dir=a.project)
+    lines = []
+    for ref in res["unresolved"]:
+        lines.append(f"UNRESOLVED {ref}: cited in the report but matches no paper card (possibly fabricated)")
+    for r in res["papers"]:
+        head = f"{r['verdict'].upper()} {r['id']}" + (f": {_clip(r['title'], 70)}" if r.get("title") else "")
+        lines.append(head)
+        for c in r["checks"]:
+            if c["level"] != "ok" or a.verbose:
+                lines.append(f"  {c['level']:9s} {c['check']}: {c['message']}")
+    if not lines:
+        lines.append("nothing to check: give paper ids or --report <issue or experiment id>")
+    else:
+        lines.append("all citations check out" if res["ok"] else
+                     "problems found: do not cite a paper whose verdict is FABRICATED OR WRONG, NO CARD or UNRESOLVED")
+    return Out(res, "\n".join(lines), 0 if res["ok"] else 1)
+
+
+def cmd_lit_bibtex(a) -> Out:
+    res = api.lit_bibtex(a.ref, source=a.source, write=a.write, project_dir=a.project)
+    text = res["bibtex"]
+    if res["written"]:
+        text += f"\nwritten to {res['card']} (bibtex_source: {res['source']})"
+    return Out(res, text)
+
+
 def cmd_lit_queries(a) -> Out:
     res = api.lit_queries(n=a.n, project_dir=a.project)
     rows = [[(q.get("at") or "")[:16], q.get("kind"), _clip(q.get("query"), 70), len(q.get("results") or [])]
@@ -429,6 +548,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("selectors", nargs="*")
     sp.add_argument("--benchmark", metavar="ID:KEY", help="published entry to compare with")
     sp.add_argument("--baseline", help="group label, config-hash prefix or experiment used as baseline")
+    sp.add_argument("--also", action="append", metavar="METRIC",
+                    help="another eval metric (e.g. an issue's), read at the checkpoint the primary metric selects; "
+                         "repeatable")
+
+    sp = add(sub, "writeup", cmd_writeup, "paper-ready report of an issue or experiment in reports/<id>/: "
+                                          "tables, figures, provenance, references (refreshes generated parts only)")
+    sp.add_argument("ids", nargs="*", metavar="ID", help="issue or experiment ids (default: refresh every report)")
+    sp.add_argument("--no-figures", action="store_true", help="skip the figures (no matplotlib needed)")
 
     sp = add(sub, "leaderboard", cmd_leaderboard, "best configs by the validation metric")
     sp.add_argument("--top", type=int, default=10)
@@ -442,11 +569,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("selectors", nargs="+")
     sp.add_argument("--split", default="val")
 
-    q = sub.add_parser("queue", help="offline batches of runs").add_subparsers(dest="queue_command",
-                                                                               metavar="<run|status|list>")
-    sp = add(q, "run", cmd_queue_run, "run a queue file's pending jobs (resumable; Ctrl-C stops cleanly)")
+    q = sub.add_parser("queue", help="offline batches of runs").add_subparsers(
+        dest="queue_command", metavar="<run|status|list|reset>")
+    sp = add(q, "run", cmd_queue_run, "run a queue file's pending jobs here (resumable; Ctrl-C stops cleanly), "
+                                      "or submit them to Slurm")
     sp.add_argument("file")
-    sp.add_argument("--dry-run", action="store_true", help="print the commands only")
+    sp.add_argument("--executor", help="where to run: local or an executor from labmind.yaml "
+                                       "(default: the queue's, else the project's)")
+    sp.add_argument("--dry-run", action="store_true", help="print the commands (and the first Slurm script) only")
     sp.add_argument("--retry-failed", action="store_true", help="rerun failed and diverged jobs")
     sp.add_argument("--keep-going", action="store_true", help="continue after a failed job")
     sp.add_argument("--notify", action="store_true", help="desktop notification when the queue ends")
@@ -454,6 +584,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add(q, "status", cmd_queue_status, "jobs of a queue file and their states")
     sp.add_argument("file")
     add(q, "list", cmd_queue_list, "all queue files with progress")
+    sp = add(q, "reset", cmd_queue_reset, "archive a queue's runs so it starts from scratch "
+                                          "(prints the plan; --yes moves them)")
+    sp.add_argument("file")
+    sp.add_argument("--only", metavar="I,J", help="job indices to reset")
+    sp.add_argument("--yes", action="store_true", help="archive the run directories")
+
+    add(sub, "executors", cmd_executors, "where jobs can run: local and the Slurm executors in labmind.yaml")
+
+    j = sub.add_parser("job", help="Slurm jobs other than queued runs").add_subparsers(
+        dest="job_command", metavar="<submit|list>")
+    sp = add(j, "submit", cmd_job_submit, "submit a command as a Slurm job with an executor's setup; "
+                                          "put the command after --")
+    sp.add_argument("--executor", help="Slurm executor (default: the project's, or the only one)")
+    sp.add_argument("--name", help="job name (default: from the command)")
+    sp.add_argument("--time", help="time limit, e.g. 30, 2:00:00 or 1-00:00:00")
+    sp.add_argument("--sbatch", action="append", metavar="KEY=VALUE",
+                    help="sbatch option, repeatable (e.g. mem=64G, gres=gpu:1, or a bare flag such as exclusive)")
+    sp.add_argument("--write", metavar="PATH", help="save the script here (relative to the project)")
+    sp.add_argument("--dry-run", action="store_true", help="do not submit (prints the script unless --write)")
+    sp.add_argument("cmd", nargs=argparse.REMAINDER, help="the command; {python} is the executor's interpreter")
+    sp = add(j, "list", cmd_job_list, "Slurm jobs submitted from this project, with their states")
+    sp.add_argument("-n", type=int, default=20, help="number of jobs")
 
     add(sub, "test-ledger", cmd_test_ledger, "every recorded test-set evaluation")
 
@@ -491,7 +643,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("id")
 
     lit = sub.add_parser("lit", help="arXiv search, paper sources, citations").add_subparsers(
-        dest="lit_command", metavar="<search|get|sections|read|tables|citations|references|queries>")
+        dest="lit_command", metavar="<search|get|sections|read|tables|citations|references|verify|bibtex|queries>")
     sp = add(lit, "search", cmd_lit_search, "search arXiv (keywords or ti:/abs:/au:/cat: syntax)")
     sp.add_argument("query", nargs="+")
     sp.add_argument("-n", type=int, default=10, help="results (max 100)")
@@ -519,6 +671,18 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("-n", type=int, default=n)
         if name == "citations":
             sp.add_argument("--sort", choices=["citations", "year"], default="citations")
+    sp = add(lit, "verify", cmd_lit_verify, "check that paper cards describe real papers (arXiv, DOI) and that a "
+                                            "report's citations all resolve to cards (exit 1 on problems)")
+    sp.add_argument("ids", nargs="*", metavar="PAPER", help="paper card ids, e.g. arxiv:1402.4735")
+    sp.add_argument("--report", metavar="ID", help="check every paper an issue's or experiment's report cites")
+    sp.add_argument("--doi-source", choices=["s2", "inspire", "none"], default="s2",
+                    help="where to resolve DOIs (default Semantic Scholar; none skips the DOI check)")
+    sp.add_argument("-v", "--verbose", action="store_true", help="also list the checks that passed")
+    sp = add(lit, "bibtex", cmd_lit_bibtex, "BibTeX of a paper from INSPIRE-HEP, Semantic Scholar or arXiv")
+    sp.add_argument("ref", help="paper card id, arXiv id or doi:<doi>")
+    sp.add_argument("--source", choices=["inspire", "s2", "arxiv"], default="inspire",
+                    help="inspire for high-energy physics, s2 otherwise, arxiv as a fallback")
+    sp.add_argument("--write", action="store_true", help="put the entry in the paper card's Citation section")
     sp = add(lit, "queries", cmd_lit_queries, "searches already made in this project")
     sp.add_argument("-n", type=int, default=30)
 
@@ -536,7 +700,8 @@ def main(argv: list[str] | None = None) -> int:
     handler = getattr(args, "handler", None)
     if handler is None:
         # `labmind`, or a command group without its subcommand
-        group = {"queue": "queue_command", "memory": "memory_command", "lit": "lit_command"}.get(args.command or "")
+        group = {"queue": "queue_command", "memory": "memory_command", "lit": "lit_command",
+                 "job": "job_command"}.get(args.command or "")
         parser.parse_args([args.command, "--help"] if group else ["--help"])
         return 2
     args.json = args.json or args.g_json

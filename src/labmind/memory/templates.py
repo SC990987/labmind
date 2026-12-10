@@ -89,6 +89,28 @@ PLAYBOOK = """## When to use
 ## Verification
 """
 
+ISSUE = """## Symptom
+<!-- What goes wrong, where (runs, split, which inputs, classes, regions or conditions), how it was
+measured, and the numbers (from reports or an analysis script, with its path). Seen in how many seeds? -->
+
+## Diagnosis
+<!-- Candidate causes, the checks that tell them apart, and what each check showed. Rule out bugs in
+data handling, preprocessing and evaluation first. -->
+
+## Literature
+<!-- The problem named as papers name it: several phrasings, including the terms of other fields that
+meet the same mechanism. Searches made, and papers that address it (card ids, with the section or
+table where the method and its measured effect are reported). -->
+
+## Candidate fixes
+<!-- Ranked: method, source, why it fits the diagnosed cause, expected effect, cost, experiment id
+once one tests it. -->
+
+## Resolution
+<!-- What fixed it (experiment ids, effect with uncertainty, on the metric that showed the problem and
+on the primary metric), or why it stays open. Resolved: write a troubleshooting lesson. -->
+"""
+
 AGENDA = """## Objective
 
 ## Current best
@@ -96,6 +118,9 @@ AGENDA = """## Objective
 
 ## In flight
 <!-- Queued or running work: queue file, what it tests, what to look at when it finishes. -->
+
+## Open issues
+<!-- Problems seen in the runs (issue ids), ranked by how much they limit the objective. -->
 
 ## Next up
 <!-- Ranked hypotheses: expected gain, cost, evidence. -->
@@ -112,5 +137,6 @@ BODIES = {
     "experiment": EXPERIMENT,
     "lesson": LESSON,
     "playbook": PLAYBOOK,
+    "issue": ISSUE,
     "agenda": AGENDA,
 }

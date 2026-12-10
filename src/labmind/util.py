@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import socket
 import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -198,6 +199,20 @@ def pid_alive(pid: int | None) -> bool:
     except (OSError, ValueError):
         return False
     return True
+
+
+def host_id() -> str:
+    """Short, stable id of this machine (a hash of its hostname).
+
+    Run status files record it so a process can be checked for liveness only
+    where it can be seen (the same host). A hash, not the name: a laptop's
+    hostname often contains its owner's name.
+    """
+    try:
+        name = socket.gethostname()
+    except OSError:  # pragma: no cover - no hostname at all
+        name = ""
+    return hashlib.sha256(name.encode()).hexdigest()[:12]
 
 
 def table(rows: list[list[Any]], header: list[str] | None = None) -> str:
