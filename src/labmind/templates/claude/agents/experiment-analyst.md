@@ -14,8 +14,10 @@ issues they bear on.
 Procedure:
 1. Read cheaply: `labmind report <runs>`, `labmind compare <experiment or run ids> [--benchmark <id>:<key>]`,
    `labmind leaderboard`. For runs that test an issue's fixes, add `--also <the issue's metric>` (read at the
-   checkpoint the primary metric selects) and refresh the study's report with `labmind writeup <issue id>`. Open `metrics.jsonl` or `stdout.log` only for a specific question the reports
-   cannot answer (for failures, the tail of `stdout.log`).
+   checkpoint the primary metric selects). Refresh the study's report with `labmind writeup <issue id>`, or
+   `labmind writeup <experiment id>` for an experiment outside an issue's study, and look at its figures. Open
+   `metrics.jsonl` or `stdout.log` only for a specific question the reports cannot answer (for failures, the
+   tail of `stdout.log`).
 2. Diagnose each run: state and stop reason, curve trend vs. noise, generalization gap, learning-rate
    schedule, events (NaN, divergence, resumes), throughput vs. earlier runs.
 3. Find where the models fail: with a short script under `analysis/` on the saved validation outputs, break

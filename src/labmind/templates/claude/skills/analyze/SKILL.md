@@ -18,8 +18,12 @@ Analyze: $ARGUMENTS (default: everything that finished since `memory/agenda.md` 
 4. Check that every problem found has an issue record with its symptom, its evidence and, where a metric captures
    it, its `metric`.
 5. Check that memory is updated (experiment records, issues, lessons, agenda) and `labmind memory lint` is clean.
-6. Report to the user: results with uncertainty, decisions, issues opened, anomalies.
-7. Without waiting to be asked, continue the fix workflow: invoke the fix-issue skill with the issue id, at step 4
+6. Write up each experiment these runs decided that is not part of an issue's study (a reproduction, a baseline,
+   a planned comparison): `labmind writeup <experiment id>`, then write its sections by `labmind guide reporting`
+   and `labmind guide writing` (the user's own writing guidelines take precedence). If it cites papers, the
+   reference-checker must return PASS before the user sees it. Issue studies are written up by fix-issue.
+7. Report to the user: results with uncertainty, decisions, issues opened, anomalies, and the reports' paths.
+8. Without waiting to be asked, continue the fix workflow: invoke the fix-issue skill with the issue id, at step 4
    for an issue whose fix experiments just finished, at step 6 for one whose final model just finished, and at
    step 1 for each new issue. With several new issues, take the most severe first and one at a time, unless they
    are independent; tell the user the order. With no issue to work on, recommend `/next`.
